@@ -2,6 +2,19 @@
 
 Kept in the shape of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versioned by [semver](https://semver.org/spec/v2.0.0.html)
 
+## [Unreleased]
+
+### Added
+
+- Import VMess, Shadowsocks, Hysteria v1, TUIC v5, and AnyTLS links. Hysteria links can specify a port list or range
+
+### Fixed
+
+- VLESS links retain the requested UDP packet format. HTTP Upgrade links retain the `Host` value, and WebSocket links can specify early data in the path
+- The importer rejects unsupported TLS pins and TCP headers instead of discarding them
+- Profile names with emoji or non-ASCII letters get distinct ASCII aliases. The same name gets the same alias in plain or percent-encoded form
+- Read standard and URL-safe base64 subscriptions even if they omit padding or span several lines
+
 ## [3.2.0] - 2026-10-21
 
 ### Added

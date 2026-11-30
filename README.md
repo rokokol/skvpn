@@ -51,7 +51,7 @@ Came over from my rice, **[rokokol/huix](https://github.com/rokokol/huix)**
 | --- | --- |
 | `skvpn sub set <url>` | store a subscription and sync it right away |
 | `skvpn sub sync [--if-stale]` | refresh profiles from the stored subscription; `--if-stale` only after a day |
-| `skvpn add <uri>…` | add profiles from `vless://`, `hysteria2://`/`hy2://` or `trojan://` share links |
+| `skvpn add <uri>…` | add profiles from share links |
 | `skvpn rm <name>…` | delete profiles; the running one is refused |
 | `skvpn ls [--names \| --servers]` | list profiles; `--names` prints bare names and needs no root; `--servers` adds each node's address, kept out of the table otherwise |
 | `skvpn up <name>` | sync if stale, [hold](#hold) the network, stop the active profile, start this one, remember it for boot |
@@ -81,6 +81,8 @@ Came over from my rice, **[rokokol/huix](https://github.com/rokokol/huix)**
 Everything that writes or talks to systemd needs root, and so do `ping`, `measure` and `top` (the profiles and the API secret are root-only); `ls --names`, `status`, `split ls` and a bare `boot` do not
 
 `down` forgets the last `up` but leaves a pin alone — pinning is precisely "this one on boot, whatever I switch to meanwhile". A pinned profile that gets deleted or pruned drops its pin, and boot follows the last `up` again. The word `last` is reserved by `boot`, so a profile of that name cannot be pinned
+
+Share links support VLESS, VMess, Trojan, Shadowsocks, Hysteria, Hysteria2, TUIC v5 and AnyTLS. Use `skvpn ls --names` to find the alias for a name with emoji or non-ASCII letters. The importer skips options that sing-box cannot use, such as XHTTP and legacy TCP HTTP headers
 
 ## How it is put together
 

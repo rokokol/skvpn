@@ -6,6 +6,7 @@ shared base comes from the NixOS module. Switching is `systemctl start sing-box@
 """
 
 import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -120,8 +121,12 @@ def need_root():
 
 
 def slug(name):
-    # No dots: they become the systemd instance name, where a leading one gets escaped
-    return re.sub(r"[^A-Za-z0-9_-]", "-", name)
+    ascii_name = re.sub(r"[^A-Za-z0-9_-]", "-", name)
+    if name.isascii() and len(ascii_name) <= 180:
+        return ascii_name
+    prefix = ascii_name[:160].strip("-") or "profile"
+    suffix = hashlib.sha256(name.encode()).hexdigest()[:16]
+    return f"{prefix}-{suffix}"
 
 
 def profile_path(name):
@@ -262,20 +267,98 @@ def parse_transport(q):
     sing-box cannot speak — a profile written without it would only fail at runtime."""
     network = q.get("type", "tcp")
     if network == "ws":
-        transport = {"type": "ws", "path": q.get("path", "/")}
+        path = q.get("path", "/")
+        transport = {"type": "ws", "path": path}
         if q.get("host"):
             transport["headers"] = {"Host": q["host"]}
+        prefix, sep, suffix = path.partition("?")
+        params = suffix.split("&") if sep else []
+        early = [arg[3:] for arg in params if arg.startswith("ed=")]
+        if early:
+            if len(early) != 1:
+                raise ValueError("ambiguous WebSocket early data size")
+            count = link_integer(early[0], "WebSocket early data size", 0, 2**32 - 1)
+            rest = "&".join(arg for arg in params if not arg.startswith("ed="))
+            transport.update(path=prefix + ("?" + rest if rest else ""), max_early_data=count,
+                             early_data_header_name="Sec-WebSocket-Protocol")
+        return transport
+    if network in ("http", "h2"):
+        transport = {"type": "http", "path": q.get("path", "/")}
+        if q.get("host"):
+            transport["host"] = [host.strip() for host in q["host"].split(",") if host.strip()]
         return transport
     if network == "grpc":
+        if q.get("mode", "gun") not in ("gun", "none") or q.get("authority"):
+            raise ValueError("this gRPC mode or authority has no sing-box equivalent")
         return {"type": "grpc", "service_name": q.get("serviceName", "")}
     if network == "httpupgrade":
-        return {"type": "httpupgrade", "path": q.get("path", "/")}
+        transport = {"type": "httpupgrade", "path": q.get("path", "/")}
+        if q.get("host"):
+            transport["host"] = q["host"]
+        return transport
     if network in ("tcp", "raw"):
+        if q.get("headerType", "none") != "none":
+            raise ValueError("this TCP header type has no sing-box equivalent")
         return None
     raise ValueError(f"transport {network!r} has no sing-box equivalent")
 
 
+def link_integer(value, field, minimum, maximum):
+    if not re.fullmatch(r"[0-9]{1,10}", str(value)):
+        raise ValueError(f"invalid {field}")
+    number = int(value)
+    if not minimum <= number <= maximum:
+        raise ValueError(f"invalid {field}")
+    return number
+
+
+def decode_share_text(value):
+    raw = value.rstrip("=")
+    return base64.b64decode(raw + "=" * (-len(raw) % 4), altchars=b"-_", validate=True).decode()
+
+
+def link_tls(host, q, security="tls"):
+    if security not in ("none", "tls", "reality"):
+        raise ValueError("unsupported TLS security mode")
+    if any(q.get(key) for key in ("pinSHA256", "pcs", "pinnedPeerCertificateChainSha256")):
+        raise ValueError("the TLS certificate pin has no sing-box equivalent")
+    if any(q.get(key) for key in ("ech", "vcn", "pqv")):
+        raise ValueError("unsupported TLS or REALITY verification option")
+    if security == "none":
+        return None
+    tls = {"enabled": True, "server_name": q.get("sni") or q.get("peer") or host}
+    bypass = [q[k].lower() for k in ("insecure", "allowInsecure", "allow_insecure") if k in q]
+    if any(v not in ("0", "1", "true", "false") for v in bypass):
+        raise ValueError("invalid TLS allow-insecure value")
+    if bypass and all(v in ("1", "true") for v in bypass) and security != "reality":
+        tls["insecure"] = True
+    if q.get("fp") or security == "reality":
+        tls["utls"] = {"enabled": True, "fingerprint": q.get("fp", "chrome")}
+    if security == "reality":
+        if not q.get("pbk"):
+            raise ValueError("REALITY link has no public key")
+        tls["reality"] = {"enabled": True, "public_key": q["pbk"]}
+        if q.get("sid"):
+            tls["reality"]["short_id"] = q["sid"]
+    if q.get("alpn"):
+        tls["alpn"] = [p.strip() for p in q["alpn"].split(",") if p.strip()]
+    return tls
+
+
+def stream_options(node, q, security):
+    tls = link_tls(node["server"], q, security)
+    if tls:
+        node["tls"] = tls
+    transport = parse_transport(q)
+    if transport:
+        node["transport"] = transport
+    return node
+
+
 def parse_vless(url, q):
+    if q.get("encryption", "none") != "none":
+        raise ValueError("unsupported VLESS encryption mode")
+
     node = {
         "type": "vless",
         "server": url.hostname,
@@ -284,77 +367,172 @@ def parse_vless(url, q):
     }
     if q.get("flow"):
         node["flow"] = q["flow"]
+    encoding = q.get("packet-encoding", q.get("packetEncoding"))
+    if encoding is not None:
+        if encoding not in ("xudp", "packetaddr", "none"):
+            raise ValueError("unsupported VLESS packet encoding")
+        node["packet_encoding"] = "" if encoding == "none" else encoding
 
-    if q.get("security") in ("tls", "reality"):
-        tls = {"enabled": True, "server_name": q.get("sni", url.hostname)}
-        if q.get("fp"):
-            tls["utls"] = {"enabled": True, "fingerprint": q["fp"]}
-        if q.get("security") == "reality":
-            tls["reality"] = {"enabled": True, "public_key": q.get("pbk", "")}
-            if q.get("sid"):
-                tls["reality"]["short_id"] = q["sid"]
-        if q.get("alpn"):
-            tls["alpn"] = q["alpn"].split(",")
-        node["tls"] = tls
+    return stream_options(node, q, q.get("security", "none"))
 
-    transport = parse_transport(q)
-    if transport:
-        node["transport"] = transport
 
+def parse_vmess(url):
+    try:
+        data = json.loads(decode_share_text(unquote(url.netloc + url.path)))
+    except (ValueError, RecursionError):
+        raise ValueError("invalid VMess base64 JSON") from None
+    if not isinstance(data, dict):
+        raise ValueError("invalid VMess JSON object")
+    q = {k: str(v) for k, v in data.items() if isinstance(v, (str, int)) and v != ""}
+    if q.get("v", "2") != "2" or not q.get("add") or not q.get("id"):
+        raise ValueError("unsupported VMess share format or missing server or UUID")
+    node = {"type": "vmess", "server": q["add"].removeprefix("[").removesuffix("]"),
+            "server_port": link_integer(q.get("port", 443), "VMess port", 1, 65535),
+            "uuid": q["id"], "security": q.get("scy", "auto"),
+            "alter_id": link_integer(q.get("aid", 0), "VMess alter ID", 0, 65535)}
+    kind = q.get("type", "none")
+    params = {**q, "type": q.get("net", "tcp"), "headerType": kind, "mode": kind,
+              "serviceName": q.get("serviceName", q.get("path", ""))}
+    return q.get("ps", ""), stream_options(node, params, q.get("tls", "none"))
+
+
+def parse_shadowsocks(url, q):
+    auth, sep, authority = url.netloc.rpartition("@")
+    try:
+        if not sep:
+            auth, sep, authority = decode_share_text(unquote(url.netloc + url.path)).rpartition("@")
+        elif ":" in auth:
+            auth = unquote(auth)
+        else:
+            auth = decode_share_text(unquote(auth))
+    except ValueError:
+        raise ValueError("invalid Shadowsocks base64 credentials") from None
+    method, colon, password = auth.partition(":")
+    server = urlparse("ss://" + authority)
+    if not sep or not colon or not method or not server.hostname or not server.port:
+        raise ValueError("invalid Shadowsocks credentials or endpoint")
+    if q.get("type", "tcp") not in ("tcp", "raw") or q.get("security", "none") != "none":
+        raise ValueError("Shadowsocks stream options require a supported SIP003 plugin")
+    plugin, _, options = q.get("plugin", "").partition(";")
+    if q.get("headerType", "none") != "none" and plugin != "obfs-local":
+        raise ValueError("this Shadowsocks TCP header has no sing-box equivalent")
+    node = {"type": "shadowsocks", "server": server.hostname, "server_port": server.port,
+            "method": method, "password": password}
+    if plugin:
+        if plugin not in ("obfs-local", "v2ray-plugin"):
+            raise ValueError("unsupported Shadowsocks plugin")
+        node.update(plugin=plugin, plugin_opts=options)
     return node
 
 
+def hysteria_endpoint(url, q):
+    authority = url.netloc.rsplit("@", 1)[-1]
+    tail = authority.partition("]")[2] if authority.startswith("[") else authority.partition(":")[2]
+    port = tail.removeprefix(":") or "443"
+    hops = q.get("mport") or (port if "," in port or "-" in port else None)
+    node = {"server": url.hostname}
+    if not hops:
+        node["server_port"] = link_integer(port, "Hysteria port", 1, 65535)
+        return node
+    if len(hops) > 2048:
+        raise ValueError("Hysteria port list is too long")
+    ranges = []
+    size = 0
+    for item in hops.split(","):
+        start, sep, end = item.partition("-")
+        first = link_integer(start, "Hysteria port", 1, 65535)
+        last = link_integer(end if sep else start, "Hysteria port", first, 65535)
+        size += last - first + 1
+        ranges.append(f"{first}:{last}")
+    if size > 65535:
+        raise ValueError("Hysteria port list is too large")
+    node["server_ports"] = ranges
+    return node
+
+
+def userinfo(url):
+    auth, sep, _ = url.netloc.rpartition("@")
+    return unquote(auth) if sep else ""
+
+
 def parse_hysteria2(url, q):
-    node = {
-        "type": "hysteria2",
-        "server": url.hostname,
-        "server_port": url.port or 443,
-        "password": unquote(url.username or ""),
-        "tls": {"enabled": True, "server_name": q.get("sni", url.hostname)},
-    }
-    if q.get("insecure") == "1":
-        node["tls"]["insecure"] = True
+    node = {"type": "hysteria2", **hysteria_endpoint(url, q), "password": userinfo(url),
+            "tls": link_tls(url.hostname, q)}
     if q.get("obfs"):
+        if q["obfs"] != "salamander":
+            raise ValueError("unsupported Hysteria2 obfuscation parameters")
         node["obfs"] = {"type": q["obfs"], "password": q.get("obfs-password", "")}
     return node
 
 
-def parse_trojan(url, q):
-    node = {
-        "type": "trojan",
-        "server": url.hostname,
-        "server_port": url.port or 443,
-        "password": unquote(url.username or ""),
-        "tls": {"enabled": True, "server_name": q.get("sni", url.hostname)},
-    }
-    if q.get("alpn"):
-        node["tls"]["alpn"] = q["alpn"].split(",")
-    transport = parse_transport(q)
-    if transport:
-        node["transport"] = transport
+def parse_hysteria(url, q):
+    if q.get("protocol", "udp") != "udp" or q.get("obfs", "xplus") != "xplus":
+        raise ValueError("unsupported Hysteria protocol or obfuscation")
+    node = {"type": "hysteria", **hysteria_endpoint(url, q), "auth_str": q.get("auth", userinfo(url)),
+            "tls": link_tls(url.hostname, q)}
+    for key, target in (("upmbps", "up_mbps"), ("downmbps", "down_mbps")):
+        if key in q:
+            node[target] = link_integer(q[key], key, 0, 2**31 - 1)
+    if q.get("obfsParam"):
+        node["obfs"] = q["obfsParam"]
     return node
+
+
+def parse_trojan(url, q):
+    node = {"type": "trojan", "server": url.hostname, "server_port": url.port or 443,
+            "password": userinfo(url)}
+    return stream_options(node, q, q.get("security", "tls"))
+
+
+def parse_tuic(url, q):
+    if not url.username or url.password is None:
+        raise ValueError("TUIC v5 requires a UUID and password")
+    node = {"type": "tuic", "server": url.hostname, "server_port": url.port or 443,
+            "uuid": unquote(url.username), "password": unquote(url.password),
+            "tls": link_tls(url.hostname, q)}
+    for key, alias, valid in (("congestion_control", "congestion-control", ("bbr", "cubic", "new_reno")),
+                              ("udp_relay_mode", "udp-relay-mode", ("native", "quic"))):
+        value = q.get(key, q.get(alias))
+        if value is not None:
+            if value not in valid:
+                raise ValueError(f"unsupported TUIC {key}")
+            node[key] = value
+    return node
+
+
+def parse_anytls(url, q):
+    return {"type": "anytls", "server": url.hostname, "server_port": url.port or 443,
+            "password": userinfo(url), "tls": link_tls(url.hostname, q)}
 
 
 PARSERS = {
     "vless": parse_vless,
+    "trojan": parse_trojan,
+    "ss": parse_shadowsocks,
+    "hysteria": parse_hysteria,
     "hysteria2": parse_hysteria2,
     "hy2": parse_hysteria2,
-    "trojan": parse_trojan,
+    "tuic": parse_tuic,
+    "anytls": parse_anytls,
 }
 
 
 def uri_to_profile(uri):
     """Return (name, config) for a share link, or raise ValueError."""
     url = urlparse(uri.strip())
-    parser = PARSERS.get(url.scheme)
-    if parser is None:
-        raise ValueError(f"scheme {url.scheme!r} is not supported by sing-box")
-    # Also what guarantees a non-empty name below: the fragment falls back to the host
-    if not url.hostname:
-        raise ValueError("the link names no server")
-    node = parser(url, {k: v[0] for k, v in parse_qs(url.query).items()})
+    q = {k: v[0] for k, v in parse_qs(url.query).items()}
+    if url.scheme == "vmess":
+        name, node = parse_vmess(url)
+    else:
+        parser = PARSERS.get(url.scheme)
+        if parser is None:
+            raise ValueError(f"scheme {url.scheme!r} has no skvpn importer")
+        if url.scheme != "ss" and not url.hostname:
+            raise ValueError("the link names no server")
+        node = parser(url, q)
+        name = ""
     node["tag"] = "proxy"
-    name = unquote(url.fragment) or url.hostname
+    name = unquote(url.fragment).strip() or name.strip() or node["server"]
     if slug(name) == TOR_NAME:
         raise ValueError(f"{TOR_NAME} is the name of the host's own Tor profile — rename the link")
     return name, {"outbounds": [node]}
@@ -788,9 +966,10 @@ def fetch(url):
     with urllib.request.urlopen(req, timeout=20) as resp:
         raw = resp.read().decode()
     try:
-        return base64.b64decode(raw + "===").decode()
-    except Exception:
+        decoded = decode_share_text("".join(raw.split()))
+    except ValueError:
         return raw
+    return decoded if "://" in decoded else raw
 
 
 def sync(if_stale=False, fatal=True):

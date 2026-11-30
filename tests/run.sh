@@ -137,6 +137,39 @@ world vless-ws-parses
 sv add "$VLESS_WS" >/dev/null
 golden WS
 
+world vless-reality-raw-preserves-xudp
+sv add 'vless://11111111-2222-3333-4444-555555555555@node.example.com:54075?security=reality&flow=xtls-rprx-vision&pbk=PUBKEY&sid=abcd&fp=chrome&packet-encoding=xudp&sni=front.example.com&type=tcp&headerType=none&host=front.example.com&path=/#Hong Kong%201473%20/%20Example' >/dev/null
+if jq -e '.outbounds[0] | .server_port == 54075 and .packet_encoding == "xudp" and .flow == "xtls-rprx-vision" and .tls.server_name == "front.example.com" and .tls.reality.short_id == "abcd" and (has("transport") | not)' "$(profile Hong-Kong-1473---Example)" >/dev/null; then
+  ok
+else
+  fail "the raw REALITY link did not preserve its VLESS options"
+fi
+
+world vless-packet-encoding-aliases
+sv add 'vless://u@node.example.com?packetEncoding=packetaddr#PacketAddr' 'vless://u@node.example.com?packet-encoding=none#NoXUDP' >/dev/null
+if jq -e '.outbounds[0].packet_encoding == "packetaddr"' "$(profile PacketAddr)" >/dev/null &&
+  jq -e '.outbounds[0].packet_encoding == ""' "$(profile NoXUDP)" >/dev/null; then
+  ok
+else
+  fail "the explicit packet encoding did not survive import"
+fi
+
+world vless-httpupgrade-keeps-host
+sv add 'vless://u@edge.example.com?security=tls&sni=front.example.com&type=httpupgrade&host=front.example.com&path=%2Fa#Upgrade' >/dev/null
+if jq -e '.outbounds[0].transport | .type == "httpupgrade" and .host == "front.example.com" and .path == "/a"' "$(profile Upgrade)" >/dev/null; then
+  ok
+else
+  fail "the HTTP Upgrade Host did not survive import"
+fi
+
+world vless-skips-options-it-cannot-honor
+out=$(sv add 'vless://u@node.example.com?type=tcp&headerType=http#Header' 'vless://u@node.example.com?packet-encoding=unknown#Packet' 'vless://u@node.example.com?security=unknown#Security' 'vless://u@node.example.com?encryption=mlkem768x25519plus#Encryption' 2>&1)
+if [[ "$out" == *'TCP header'* && "$out" == *'packet encoding'* && "$out" == *'security'* && "$out" == *'encryption'* && ! -e $(profile Header) && ! -e $(profile Packet) && ! -e $(profile Security) && ! -e $(profile Encryption) ]]; then
+  ok
+else
+  fail "a profile silently dropped a required protocol option"
+fi
+
 world hysteria2-parses
 sv add "$HY2" >/dev/null
 golden HY2
@@ -164,6 +197,80 @@ if [[ "$out" == *skip* && ! -e $(profile X) && "$out2" == *skip* && ! -e $(profi
   ok
 else
   fail "a transport sing-box cannot speak did not skip"
+fi
+
+world mixed-share-link-formats-import
+id=11111111-2222-3333-4444-555555555555
+vmess=$(printf '%s' '{"v":"2","ps":"VMess test","add":"edge.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","scy":"auto","net":"ws","type":"none","host":"front.example.com","path":"/socket","tls":"tls","sni":"front.example.com"}' | base64 -w0)
+ss_user=$(printf '%s' 'aes-128-gcm:pass:word' | base64 -w0)
+ss_legacy=$(printf '%s' 'aes-128-gcm:pass@word@[2001:db8::1]:8388' | base64 -w0)
+sv add "vmess://$vmess" "ss://$ss_user@edge.example.com:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dfront.example.com#SIP002" \
+  "ss://$ss_legacy#LegacySS" 'ss://aes-128-gcm:p%3Ass@edge.example.com:8388#PlainSS' \
+  "tuic://$id:p%40ss@edge.example.com?allow_insecure=0&sni=front.example.com&congestion_control=bbr&udp_relay_mode=quic&alpn=h3#TUIC" \
+  'hy2://user:p%40ss@[2001:db8::2]:443,2000-2002/?obfs=salamander&obfs-password=test#Hopping' \
+  'hysteria2://test@edge.example.com:443?mport=4000-4003,4555#Hopping3x' \
+  'hysteria://test@edge.example.com:443?peer=front.example.com&upmbps=8&downmbps=16&obfs=xplus&obfsParam=test-mask#HY1' \
+  'anytls://p%40ss@edge.example.com:8443?sni=front.example.com#AnyTLS' >/dev/null
+if jq -e '.outbounds[0] | .type == "vmess" and .transport.headers.Host == "front.example.com" and .tls.enabled and .alter_id == 0' "$(profile VMess-test)" >/dev/null &&
+  jq -e '.outbounds[0] | .type == "shadowsocks" and .password == "pass:word" and .plugin == "obfs-local" and .plugin_opts == "obfs=http;obfs-host=front.example.com"' "$(profile SIP002)" >/dev/null &&
+  jq -e '.outbounds[0] | .server == "2001:db8::1" and .password == "pass@word" and .server_port == 8388' "$(profile LegacySS)" >/dev/null &&
+  jq -e '.outbounds[0].password == "p:ss"' "$(profile PlainSS)" >/dev/null &&
+  jq -e '.outbounds[0] | .type == "tuic" and .password == "p@ss" and .tls.alpn == ["h3"] and .congestion_control == "bbr" and .udp_relay_mode == "quic"' "$(profile TUIC)" >/dev/null &&
+  jq -e '.outbounds[0] | .type == "hysteria2" and .password == "user:p@ss" and .server == "2001:db8::2" and .server_ports == ["443:443", "2000:2002"]' "$(profile Hopping)" >/dev/null &&
+  jq -e '.outbounds[0].server_ports == ["4000:4003", "4555:4555"]' "$(profile Hopping3x)" >/dev/null &&
+  jq -e '.outbounds[0] | .type == "hysteria" and .auth_str == "test" and .tls.server_name == "front.example.com" and .up_mbps == 8 and .down_mbps == 16 and .obfs == "test-mask"' "$(profile HY1)" >/dev/null &&
+  jq -e '.outbounds[0] | .type == "anytls" and .password == "p@ss" and .server_port == 8443' "$(profile AnyTLS)" >/dev/null; then
+  ok
+else
+  fail "an import lost a protocol field or did not produce a profile"
+fi
+
+case_name=mixed-link-profiles-pass-the-real-sing-box
+real=$(type -ap sing-box | grep -v -x -F "$HERE/stub/sing-box" | head -n 1 || true)
+if [[ -n "$real" ]] && jq -s '{outbounds: [.[].outbounds[0]] | to_entries | map(.value + {tag: ("node-" + (.key | tostring))})}' \
+  "$SKVPN_ROOT"/etc/sing-box/profiles/*.json >"$SKVPN_ROOT/combined.json" &&
+  err=$("$real" check -c "$SKVPN_ROOT/combined.json" 2>&1); then
+  ok
+else
+  fail "the real sing-box refused the imported profiles: ${err:-no config or no real sing-box}"
+fi
+
+world share-link-transport-variants
+sv add 'vless://u@edge.example.com?type=h2&security=tls&host=front.example.com&path=%2Fa#H2' \
+  'vless://u@edge.example.com?type=ws&path=%2Fstream%3Fed%3D2048%26a%3Db#Early' \
+  'trojan://test@edge.example.com?security=reality&pbk=PUBKEY&sid=abcd&sni=front.example.com#TrojanReality' >/dev/null
+if jq -e '.outbounds[0].transport == {type: "http", host: ["front.example.com"], path: "/a"}' "$(profile H2)" >/dev/null &&
+  jq -e '.outbounds[0].transport | .path == "/stream?a=b" and .max_early_data == 2048 and .early_data_header_name == "Sec-WebSocket-Protocol"' "$(profile Early)" >/dev/null &&
+  jq -e '.outbounds[0].tls | .reality.enabled and .server_name == "front.example.com" and .utls.enabled' "$(profile TrojanReality)" >/dev/null; then
+  ok
+else
+  fail "a stream transport or TLS option was lost"
+fi
+
+world unsafe-or-malformed-entries-do-not-stop-the-import
+out=$(sv add 'vmess://%%%#BadVMess' 'ss://bad%25@edge.example.com:8388#BadSS' \
+  'ss://aes-128-gcm:p@edge.example.com:8388?plugin=not-local#BadPlugin' \
+  'hy2://test@edge.example.com:99999,2000/?sni=front.example.com#BadPort' \
+  'hy2://test@edge.example.com?pinSHA256=abcd&insecure=1#Pinned' \
+  'vless://u@edge.example.com?type=grpc&mode=multi#Multi' 'hy2://test@edge.example.com#StillImported' 2>&1)
+if [[ $(grep -c 'skip' <<<"$out") == 6 && "$out" == *'certificate pin'* && "$out" != *Traceback* && -e $(profile StillImported) ]] &&
+  [[ $(find "$SKVPN_ROOT/etc/sing-box/profiles" -name '*.json' | wc -l) == 1 ]]; then
+  ok
+else
+  fail "an incompatible entry produced a profile, exposed an exception, or stopped its neighbor"
+fi
+
+world unicode-link-names-have-distinct-stable-aliases
+sv add 'trojan://p@one.example.com#🇸🇪 Север' 'trojan://p@two.example.com#🇳🇴 Север' \
+  'trojan://p@three.example.com#🇸🇪 Stockholm' 'trojan://p@four.example.com#%F0%9F%87%B3%F0%9F%87%B4%20Stockholm' \
+  'trojan://p@fallback.example.com#%20' >/dev/null
+before=$(sv ls --names)
+sv add 'trojan://p@one.example.com#%F0%9F%87%B8%F0%9F%87%AA%20%D0%A1%D0%B5%D0%B2%D0%B5%D1%80' >/dev/null
+if [[ "$before" == "$(sv ls --names)" && $(grep -c . <<<"$before") == 5 && "$before" == *fallback-example-com* ]] &&
+  ! grep -q '[^A-Za-z0-9_-]' <<<"$before"; then
+  ok
+else
+  fail "profile names with emoji or Cyrillic collided or changed when encoded"
 fi
 
 world serverless-link-is-skipped-not-a-traceback
@@ -1562,6 +1669,27 @@ if [[ -e $(profile HY2) && -e $(profile TROJAN-node) &&
   ok
 else
   fail "sub set did not write both profiles and guard the url"
+fi
+
+world sync-keeps-unicode-names-across-subscription-encodings
+sweden='trojan://p@sweden.example.com#🇸🇪 Север + CDN'
+norway='trojan://q@norway.example.com#%F0%9F%87%B3%F0%9F%87%B4%20%D0%A1%D0%B5%D0%B2%D0%B5%D1%80%20%2B%20CDN'
+emoji='trojan://r@emoji.example.com#😀'
+url=$(sub_body "$sweden" "$norway" "$emoji")
+sv sub set "$url" >/dev/null
+snapshot() {
+  jq -cs 'map(.outbounds[0].server)' "$SKVPN_ROOT"/etc/sing-box/profiles/*.json
+}
+names=$(sv ls --names)
+servers=$(snapshot)
+python3 -c 'import base64, sys, urllib.parse as u; lines = [uri.partition("#") for uri in sys.argv[1:]]; data = "\n".join(head + sep + (u.unquote(name) if i == 1 else u.quote(name, safe="")) for i, (head, sep, name) in enumerate(lines)); value = base64.urlsafe_b64encode(data.encode()).decode().rstrip("="); print("\n".join(value[i:i+29] for i in range(0,len(value),29)))' \
+  "$sweden" "$norway" "$emoji" >"${url#file://}"
+sv sub sync >/dev/null
+if [[ $(grep -c . <<<"$names") == 3 && "$names" == "$(sv ls --names)" &&
+"$(jq -c sort <<<"$servers")" == '["emoji.example.com","norway.example.com","sweden.example.com"]' && "$servers" == "$(snapshot)" ]]; then
+  ok
+else
+  fail "the subscription replaced a distinct profile or changed an alias when it changed the encoding"
 fi
 
 world sync-stamp-carries-no-secret
