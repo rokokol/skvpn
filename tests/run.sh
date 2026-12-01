@@ -1692,6 +1692,56 @@ else
   fail "the subscription replaced a distinct profile or changed an alias when it changed the encoding"
 fi
 
+world sync-keeps-distinct-nodes-with-the-same-name
+first='trojan://p@first.example.com#Shared'
+second='trojan://q@second.example.com#Shared'
+literal='trojan://r@literal.example.com#Shared--2'
+url=$(sub_body "$first")
+sv sub set "$url" >/dev/null
+sub_body "$second" "$first" "$second" "$literal" >/dev/null
+sv sub sync >/dev/null
+names=$(sv ls --names)
+servers=$(snapshot)
+manifest="$SKVPN_ROOT/etc/sing-box/subscription.profiles"
+if [[ $(jq -cr 'sort' <<<"$servers") == '["first.example.com","literal.example.com","second.example.com"]' &&
+$(jq -r '.outbounds[0].server' "$(profile Shared)") == first.example.com &&
+$(jq -r '.outbounds[0].server' "$(profile Shared--2)") == literal.example.com &&
+$(sort "$manifest") == "$names" ]]; then
+  ok
+else
+  fail "sync lost a node, changed an existing name, or wrote a duplicate manifest entry"
+fi
+
+world sync-retains-aliases-when-a-collision-changes
+url=$(sub_body "$first" "$second")
+sv sub set "$url" >/dev/null
+names=$(sv ls --names)
+servers=$(snapshot)
+sub_body "$second" "$first" >/dev/null
+sv sub sync >/dev/null
+if [[ "$names" == "$(sv ls --names)" && "$servers" == "$(snapshot)" &&
+$(jq -r 'length' <<<"$servers") == 2 ]]; then
+  ok
+else
+  fail "the order of equal names changed the profiles behind them"
+fi
+second_name=$(sv ls --names | grep -v '^Shared$' || true)
+sub_body "$second" >/dev/null
+export FAKE_ACTIVE=Shared
+sv sub sync >/dev/null
+if [[ -n "$second_name" && -e $(profile "$second_name") &&
+$(jq -r '.outbounds[0].server' "$(profile Shared)") == first.example.com ]]; then
+  unset FAKE_ACTIVE
+  sv sub sync >/dev/null
+  if [[ $(sv ls --names) == "$second_name" ]]; then
+    ok
+  else
+    fail "the dropped profile persisted after it stopped"
+  fi
+else
+  fail "sync replaced the active profile or changed the name of the remaining node"
+fi
+
 world sync-stamp-carries-no-secret
 url=$(sub_body "$HY2")
 sv sub set "$url" >/dev/null

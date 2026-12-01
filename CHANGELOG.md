@@ -14,6 +14,7 @@ Kept in the shape of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), v
 - The importer rejects unsupported TLS pins and TCP headers instead of discarding them
 - Profile names with emoji or non-ASCII letters get distinct ASCII aliases. The same name gets the same alias in plain or percent-encoded form
 - Read standard and URL-safe base64 subscriptions even if they omit padding or span several lines
+- `skvpn sub sync` keeps distinct nodes with the same name in separate profiles. A change in subscription order no longer swaps those nodes
 
 ## [3.2.0] - 2026-10-21
 

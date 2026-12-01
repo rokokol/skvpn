@@ -120,9 +120,12 @@ def need_root():
         die("needs root — try `sudo skvpn …`")
 
 
+MAX_PROFILE_NAME = 180
+
+
 def slug(name):
     ascii_name = re.sub(r"[^A-Za-z0-9_-]", "-", name)
-    if name.isascii() and len(ascii_name) <= 180:
+    if name.isascii() and len(ascii_name) <= MAX_PROFILE_NAME:
         return ascii_name
     prefix = ascii_name[:160].strip("-") or "profile"
     suffix = hashlib.sha256(name.encode()).hexdigest()[:16]
@@ -972,6 +975,53 @@ def fetch(url):
     return decoded if "://" in decoded else raw
 
 
+def subscription_alias(stem, number):
+    suffix = f"--{number}"
+    return stem[: MAX_PROFILE_NAME - len(suffix)] + suffix
+
+
+def assign_subscription_profiles(groups, previous, existing):
+    assigned = {}
+
+    def retain(name, configs):
+        try:
+            saved = read_profile(name)
+        except FileNotFoundError:
+            return False
+        for index, config in enumerate(configs):
+            if config["outbounds"][0] == saved:
+                assigned[name] = configs.pop(index)
+                return True
+        return False
+
+    # Keep the node behind a known name when the subscription changes its order
+    owned = previous & existing
+    for stem, configs in groups.items():
+        if stem in owned:
+            retain(stem, configs)
+    for name in sorted(owned - assigned.keys()):
+        _, separator, number = name.rpartition("--")
+        if not separator or not number.isascii() or not number.isdecimal() or int(number) < 2:
+            continue
+        for stem, configs in groups.items():
+            if name == subscription_alias(stem, int(number)) and retain(name, configs):
+                break
+
+    # Do not let a generated name take an explicit name or a file due for review below
+    reserved = groups.keys() | existing
+    for stem, configs in groups.items():
+        if configs and stem not in assigned:
+            assigned[stem] = configs.pop(0)
+        number = 2
+        for config in configs:
+            alias = subscription_alias(stem, number)
+            while alias in reserved or alias in assigned:
+                number += 1
+                alias = subscription_alias(stem, number)
+            assigned[alias] = config
+    return assigned
+
+
 def sync(if_stale=False, fatal=True):
     if not SUB_URL.exists():
         # The timer runs this before any subscription is stored; that is not a failure
@@ -1000,8 +1050,9 @@ def sync(if_stale=False, fatal=True):
     # could silently swap the node behind a name the user trusts
     previous = set(MANIFEST.read_text().split()) if MANIFEST.exists() else set()
 
-    seen = []
-    ignored = []
+    existing = set(profile_names())
+    groups = {}
+    ignored = False
     for uri in (line for line in body.splitlines() if "://" in line):
         try:
             name, config = uri_to_profile(uri)
@@ -1009,28 +1060,33 @@ def sync(if_stale=False, fatal=True):
             print(f"  skip  {exc}")
             continue
         stem = slug(name)
-        if stem not in previous and profile_path(stem).exists():
-            ignored.append(stem)
+        if stem in existing and stem not in previous:
+            ignored = True
             print(f"  !  {stem} was added by hand, the subscription entry is ignored")
             continue
-        path = write_profile(name, config)
-        seen.append(path.stem)
-        print(f"  +  {path.stem}")
+        configs = groups.setdefault(stem, [])
+        if config not in configs:
+            configs.append(config)
 
     # Ignored entries still count as carried: a subscription whose every node the user has
     # added by hand is not an error, and dying here would leave no manifest to ever change
     # that — every later sync would ignore everything again, red forever
-    if not seen and not ignored:
+    if not groups and not ignored:
         message = "subscription carried nothing sing-box can speak"
         if fatal:
             die(message)
         print(f"  ~  {message}; profiles left as they are")
         return
 
+    assigned = assign_subscription_profiles(groups, previous, existing)
+    for name, config in assigned.items():
+        write_profile(name, config)
+        print(f"  +  {name}")
+
     # Drop what this subscription used to carry and no longer does
     active = running()
     spared = []
-    for gone in sorted(previous - set(seen)):
+    for gone in sorted(previous - assigned.keys()):
         path = profile_path(gone)
         if not path.exists():
             continue
@@ -1043,7 +1099,7 @@ def sync(if_stale=False, fatal=True):
         path.unlink()
         print(f"  -  {gone}")
         forget(gone)
-    MANIFEST.write_text("\n".join(seen + spared) + "\n")
+    MANIFEST.write_text("\n".join([*assigned, *spared]) + "\n")
 
     # Only the mtime is ever read; the URL is a bearer secret and lives 0600 in SUB_URL.
     # Written empty rather than touched, so a stamp that carried the URL heals itself
