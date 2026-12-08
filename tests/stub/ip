@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Stands in for `ip` only where `skvpn ping` and `skvpn measure` ask the kernel which
+# interface their target leaves through. The answer is `dev ${FAKE_ROUTE_INTERFACE:-probe0}`,
+# and FAKE_ROUTE_FAIL answers like an `ip` that cannot tell — a host without iproute2, or a
+# target it has no route for. Every question lands in IP_LOG. Anything else, `ip link` in
+# the suite's namespaces included, is the real tool
+set -euo pipefail
+if [[ "${1:-}" == "route" && "${2:-}" == "get" ]]; then
+  [[ "${FAKE_ROUTE_FAIL:-0}" == 1 ]] && exit 2
+  printf '%s\n' "$*" >>"${IP_LOG:?IP_LOG is not set}"
+  printf '%s dev %s src 10.0.0.1 uid 0\n' "${3:?no target}" "${FAKE_ROUTE_INTERFACE:-probe0}"
+  exit 0
+fi
+self=$(dirname "$(readlink -f "$0")")
+while IFS= read -r dir; do
+  [[ -n "$dir" && "$dir" != "$self" && -x "$dir/ip" ]] || continue
+  exec "$dir/ip" "$@"
+done < <(tr ':' '\n' <<<"$PATH")
+echo "ip: nothing else on PATH provides ip" >&2
+exit 2

@@ -72,6 +72,11 @@ world() {
   : >"$SYSTEMCTL_LOG"
   export JOURNALCTL_LOG="$SKVPN_ROOT/journalctl.log"
   : >"$JOURNALCTL_LOG"
+  # The interface the kernel would send a ping target through
+  export IP_LOG="$SKVPN_ROOT/ip.log"
+  : >"$IP_LOG"
+  unset FAKE_ROUTE_INTERFACE
+  unset FAKE_ROUTE_FAIL
   # The probe sing-box that `ping` starts: where the stub keeps the config it was handed
   # and the requests it answered
   export SING_BOX_CONFIG="$SKVPN_ROOT/probe-config.json"
@@ -1085,27 +1090,66 @@ fi
 
 echo "ping"
 
+probe_dirs() { find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'skvpn-ping-*' 2>/dev/null | wc -l; }
+
 # One throwaway sing-box carries every profile as an outbound tagged with its name and
 # answers the Clash delay endpoint; the config is what the stub kept, the answers are
 # what the stub was told to give
 world ping-probes-every-profile-through-a-temporary-sing-box
 sv add "$HY2" "$TROJAN" >/dev/null
+# A numeric target keeps the case off the resolver: what is being pinned here is the probe
+# the CLI builds, not this machine's DNS
 export FAKE_DELAYS='HY2=42,TROJAN-node=timeout'
-probe_dirs() { find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'skvpn-ping-*' 2>/dev/null | wc -l; }
+sv ping set 198.51.100.10 >/dev/null
 tmp_before=$(probe_dirs)
 out=$(sv ping)
 tmp_after=$(probe_dirs)
 if [[ "$out" == *"HY2"*"42 ms"* && "$out" == *"TROJAN-node"*"timeout"* ]] &&
   jq -e '.outbounds | map(.tag) | sort == ["HY2", "TROJAN-node"]' "$SING_BOX_CONFIG" >/dev/null &&
   jq -e '.route.default_mark == 8228 and .route.auto_detect_interface == true' "$SING_BOX_CONFIG" >/dev/null &&
+  [[ ! -s "$IP_LOG" ]] &&
   jq -e 'has("inbounds") | not' "$SING_BOX_CONFIG" >/dev/null &&
   jq -e '.experimental.clash_api.external_controller | startswith("127.0.0.1:")' "$SING_BOX_CONFIG" >/dev/null &&
-  grep -q 'url=https%3A%2F%2Fwww.google.com%2Fgenerate_204' "$SING_BOX_LOG" &&
+  grep -q 'url=https%3A%2F%2F198.51.100.10%2F' "$SING_BOX_LOG" &&
   [[ "$tmp_before" == "$tmp_after" ]] &&
   ! pgrep -f "$SKVPN_ROOT/probe" >/dev/null; then
   ok
 else
   fail "the probe carried the wrong outbounds, the wrong mark, the wrong url, or left something behind"
+fi
+
+# The direct profile dials the target. A proxy profile dials its own server
+world ping-binds-only-the-direct-profile-to-the-target-route
+sv add "$HY2" >/dev/null
+printf '%s\n' '{"outbounds":[{"type":"direct","tag":"proxy"}]}' >"$(profile DIRECT)"
+export FAKE_DELAYS='DIRECT=23,HY2=42'
+sv ping set 198.51.100.10 >/dev/null
+out=$(sv ping)
+if [[ "$out" == *"DIRECT"*"23 ms"* && "$out" == *"HY2"*"42 ms"* ]] &&
+  jq -e '(.route | .auto_detect_interface and (has("default_interface") | not)) and
+    (.outbounds | map(select(.tag == "DIRECT") | .bind_interface) == ["probe0"]) and
+    (.outbounds | map(select(.tag == "HY2") | has("bind_interface")) == [false])' \
+    "$SING_BOX_CONFIG" >/dev/null &&
+  grep -qx 'route get 198.51.100.10 mark 0x2024' "$IP_LOG"; then
+  ok
+else
+  fail "the target route did not apply to the direct profile alone"
+fi
+
+# A missing route must not stop the probe when sing-box can still select an interface
+world ping-keeps-working-when-the-route-is-unknown
+sv add "$HY2" >/dev/null
+printf '%s\n' '{"outbounds":[{"type":"direct","tag":"proxy"}]}' >"$(profile DIRECT)"
+export FAKE_DELAYS='DIRECT=23'
+sv ping set 198.51.100.10 >/dev/null
+export FAKE_ROUTE_FAIL=1
+out=$(sv ping DIRECT)
+if [[ "$out" == *"DIRECT"*"23 ms"* ]] &&
+  jq -e '.route.auto_detect_interface == true and (.outbounds[0] | has("bind_interface") | not)' \
+    "$SING_BOX_CONFIG" >/dev/null; then
+  ok
+else
+  fail "a probe with no route answer lost the interface sing-box picks itself, or the measurement"
 fi
 
 # A node's address is part of what a profile keeps private: no table carries it unless
@@ -1246,6 +1290,7 @@ if jq -e '. as $c | ($c.outbounds | map(.tag) | sort) == ["HY2", "TROJAN-node"] 
   jq -e '.inbounds | map(select(.type == "direct")) | all(.network == "udp" and .override_port == 53 and (.override_address | length > 0))' "$SING_BOX_CONFIG" >/dev/null &&
   jq -e '.route.rules | all(.action == "route")' "$SING_BOX_CONFIG" >/dev/null &&
   jq -e '.route.default_mark == 8228 and .route.auto_detect_interface == true' "$SING_BOX_CONFIG" >/dev/null &&
+  [[ ! -s "$IP_LOG" ]] &&
   jq -e '.dns == {"servers": [{"tag": "bootstrap", "type": "local"}], "final": "bootstrap", "strategy": "ipv4_only"}' "$SING_BOX_CONFIG" >/dev/null &&
   [[ "$tmp_before" == "$tmp_after" ]]; then
   ok

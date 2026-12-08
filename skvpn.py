@@ -639,18 +639,57 @@ def redirect_mark():
     return REDIRECT_MARK
 
 
-def probe_config(names, port, listeners=None):
+def route_interface(target):
+    """Return the kernel's interface for a marked IPv4 socket, or None without a route."""
+    host = urlparse(target).hostname or target
+    # `ip route get` takes an address and never a name, so the address the probe will dial
+    # is what the kernel is asked about: the same ipv4-only resolution the probe's own
+    # config asks for. A name that resolves nowhere here is no reason to lose the route
+    try:
+        address = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except OSError:
+        return None
+    # Asked with the mark the probe's own sockets carry, because without it the kernel
+    # answers with the active TUN: auto_route sends everything there, and this mark is
+    # what an escaping socket's route lookup uses
+    try:
+        run = subprocess.run(
+            ["ip", "route", "get", address, "mark", f"{redirect_mark():#x}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    words = run.stdout.split()
+    if run.returncode != 0 or "dev" not in words:
+        return None
+    index = words.index("dev") + 1
+    return words[index] if index < len(words) else None
+
+
+def probe_config(names, port, listeners=None, direct_target=None):
     """One throwaway sing-box: every asked profile as an outbound tagged with its name,
     the Clash API on loopback to ask for delays. `ping` stops there and has no inbounds;
     `measure` passes {name: (tcp_port, udp_port)} and gets a pair of loopback inbounds
     per exit — a mixed one to carry a download, a direct one to carry DNS over UDP —
-    each routed to that exit alone."""
+    each routed to that exit alone. `direct_target` applies to a ping with one target."""
     outbounds = []
     for name in names:
         node = read_profile(name)
         if node is None:
             die(f"broken profile: {name}")
         outbounds.append({**node, "tag": name})
+    unbound_direct = [
+        node for node in outbounds if node.get("type") == "direct" and "bind_interface" not in node
+    ]
+    # Only the direct outbound dials the ping target. A proxy dials its own server
+    if direct_target and unbound_direct:
+        interface = route_interface(direct_target)
+        if interface:
+            for node in unbound_direct:
+                node["bind_interface"] = interface
     config = {
         "log": {"level": "error"},
         # The system resolver, as the base's own bootstrap: it only ever resolves the
@@ -741,7 +780,7 @@ def delay(port, name, url):
 
 
 @contextmanager
-def probe_instance(names, exits=False, prefix="skvpn-ping-"):
+def probe_instance(names, exits=False, prefix="skvpn-ping-", direct_target=None):
     """A probe sing-box that lives only as long as the block — the config carries node
     credentials, so it sits in a private directory and goes with it. Yields the Clash API
     port and, with `exits`, the {name: (tcp_port, udp_port)} of each exit's inbounds."""
@@ -754,7 +793,8 @@ def probe_instance(names, exits=False, prefix="skvpn-ping-"):
     stderr_path = work / "stderr"
     proc = None
     try:
-        write_private(config, json.dumps(probe_config(names, port, listeners)) + "\n", 0o600)
+        settings = probe_config(names, port, listeners, direct_target)
+        write_private(config, json.dumps(settings) + "\n", 0o600)
         # A file, not a pipe: a chatty child would fill the pipe and hang the parent
         with open(stderr_path, "w") as stderr:
             proc = subprocess.Popen(
@@ -778,7 +818,7 @@ def probe_instance(names, exits=False, prefix="skvpn-ping-"):
 def measure(names):
     """{name: delay(...)} for every name, through one probe sing-box."""
     url = ping_url()
-    with probe_instance(names) as port:
+    with probe_instance(names, direct_target=url) as port:
         with ThreadPoolExecutor(max_workers=min(16, len(names))) as pool:
             return dict(zip(names, pool.map(lambda n: delay(port, n, url), names)))
 
