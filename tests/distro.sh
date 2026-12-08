@@ -32,7 +32,13 @@ declare -A IMAGE=(
 # the distribution's build does not know would refuse the whole base. The bypass flags
 # give the script every rule it has, and the guard zone is the site the guard test refuses —
 # without a leading dot, which in sing-box would match the subdomains only
-INSTALL_FLAGS=(--no-systemd --docker --tailscale --syncthing --guard-zone example.org --split curl --split path '/opt/*/bin/tor' --split ip 10.99.0.0/16 --split domain https://ubuntu.com/)
+SPLIT_ZONE=skvpn.test
+SPLIT_HOST=split.$SPLIT_ZONE
+SPLIT_ADDRESS=198.51.100.11
+PING_HOST=probe.skvpn.invalid
+PING_ADDRESS=198.51.100.10
+MARK_ADDRESS=198.51.100.12
+INSTALL_FLAGS=(--no-systemd --docker --tailscale --syncthing --guard-zone example.org --split curl --split path '/opt/*/bin/tor' --split ip 10.99.0.0/16 --split domain "https://$SPLIT_ZONE/")
 UNINSTALL_FLAGS=(--no-systemd)
 
 # Tor on every distribution: Arch's transport is an AUR package, which the harness builds
@@ -67,23 +73,40 @@ declare -A DIND_INSTALL=(
   [fedora]='dnf install -y -q moby-engine'
 )
 
+# Test-harness dependencies only, both for the probe server the ping test starts: the
+# tools that make its certificate, and the way each distribution takes a new trust anchor
+# into the store the probe's TLS stack reads
+declare -A PING_DEPS=(
+  [debian]='apt-get install -y -qq ca-certificates openssl iproute2'
+  [ubuntu]='apt-get install -y -qq ca-certificates openssl iproute2'
+  [arch]='pacman -S --noconfirm --needed openssl iproute2 ca-certificates'
+  [fedora]='dnf install -y -q openssl iproute ca-certificates'
+)
+declare -A PING_TRUST=(
+  [debian]='install -m 644 /tmp/skvpn-probe.crt /usr/local/share/ca-certificates/skvpn-probe.crt && update-ca-certificates -f'
+  [ubuntu]='install -m 644 /tmp/skvpn-probe.crt /usr/local/share/ca-certificates/skvpn-probe.crt && update-ca-certificates -f'
+  [arch]='install -m 644 /tmp/skvpn-probe.crt /etc/ca-certificates/trust-source/anchors/skvpn-probe.crt && update-ca-trust'
+  [fedora]='install -m 644 /tmp/skvpn-probe.crt /etc/pki/ca-trust/source/anchors/skvpn-probe.crt && update-ca-trust'
+)
+
 smoke() { # runs inside the container after a successful install
   local prefix="$1" out
   out=$("$prefix/bin/skvpn" 2>&1 || true)
   grep -qF 'usage: skvpn' <<<"$out"
   "$prefix/bin/skvpn" --version | grep -qxF "skvpn $(cat VERSION)"
   # No jq in these images; python3 is a preflight dependency, so it is what reads JSON
-  python3 - <<'EOF'
-import json
+  python3 - "$SPLIT_ZONE" <<'EOF'
+import json, sys
+split_zone = sys.argv[1]
 base = json.load(open("/etc/sing-box/base.d/00-base.json"))
 rules = base["route"]["rules"]
 assert {"process_name": ["curl"], "outbound": "direct"} in rules, rules
 assert {"process_path_regex": ["^/opt/[^/]*/bin/tor$"], "outbound": "direct"} in rules, rules
 assert {"ip_cidr": ["10.99.0.0/16"], "outbound": "direct"} in rules, rules
-assert {"domain_suffix": ["ubuntu.com"], "outbound": "direct"} in rules, rules
+assert {"domain_suffix": [split_zone], "outbound": "direct"} in rules, rules
 dns = base["dns"]["rules"]
 assert {"process_name": ["curl"], "action": "route", "server": "bootstrap"} in dns, dns
-assert {"domain_suffix": ["ubuntu.com"], "action": "route", "server": "bootstrap"} in dns, dns
+assert {"domain_suffix": [split_zone], "action": "route", "server": "bootstrap"} in dns, dns
 EOF
   # The declared list is what `split ls` reads back, marked as not its own
   "$prefix/bin/skvpn" split ls | grep -qE '^  name +curl +declared$'
@@ -126,56 +149,119 @@ split_setup() {
   "$prefix/bin/skvpn" split ls | grep -qF "  path  $python_dir/python3*"
 }
 
-# With the proxy outbound blocking, the only way out is a split rule. curl carries the
-# declared name rule, python3 the imperative path rule, and bash — unlisted — proves
-# the domain rule: the same request gets an answer from archive.ubuntu.com, a split
-# domain, and none from 1.1.1.1 by address, or the rest passed for the wrong reason.
-# Connecting is not the test: auto_redirect has the kernel accept the connection for
-# sing-box before any rule runs, and the block only closes it afterwards — so the
-# control asks for a response line
+# auto_redirect accepts TCP before sing-box selects an outbound. Check the server response
+split_request() {
+  # shellcheck disable=SC2016 # The child Bash expands its own arguments
+  timeout 15 bash -c '
+    exec 3<>"/dev/tcp/$1/80" || exit 1
+    printf "%s" "$2" >&3
+    read -t 10 -r line <&3 && [[ "$line" == "$3"* ]]
+  ' _ "$SPLIT_ADDRESS" "$1" "$2" 2>/dev/null
+}
+
 split_smoke() {
-  timeout 30 curl -fsSI http://archive.ubuntu.com/ >/dev/null ||
-    timeout 30 curl -fsSI http://archive.ubuntu.com/ >/dev/null
-  timeout 30 python3 -c 'import urllib.request; urllib.request.urlopen("http://archive.ubuntu.com/", timeout=20).read(1)'
-  # shellcheck disable=SC2016 # the inner bash expands $line, this one must not
-  bash_head() {
-    timeout 15 bash -c '
-      exec 3<>"/dev/tcp/$1/80" || exit 1
-      printf "HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n" "$1" >&3
-      read -t 10 -r line <&3 && [[ -n "$line" ]]
-    ' _ "$1" 2>/dev/null
-  }
-  bash_head archive.ubuntu.com || bash_head archive.ubuntu.com || {
-    echo "  !! an unlisted process got no answer from a split domain" >&2
+  local url="http://$SPLIT_ADDRESS/" resolved address
+  timeout 30 curl --noproxy '*' -fsSI "$url" >/dev/null || {
+    echo "  !! the process name rule blocked curl" >&2
     return 1
   }
-  if bash_head 1.1.1.1; then
-    echo "  !! an unlisted process got an answer past the blocking outbound" >&2
+  timeout 30 python3 -c '
+import sys, urllib.request
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+assert client.open(sys.argv[1], timeout=20).status == 204
+' "$url" || return 1
+
+  local head blind=$'SKVPN\n'
+  printf -v head 'HEAD / HTTP/1.0\r\nHost: %s\r\n\r\n' "$SPLIT_HOST"
+  split_request "$head" 'HTTP/1.0 204 ' || {
+    echo "  !! an unlisted process got no answer with a split Host header" >&2
+    return 1
+  }
+  if split_request "$blind" OK; then
+    echo "  !! an unlisted process got an answer before the DNS lookup" >&2
     return 1
   fi
-  # The same split domain with a request the sniffer cannot read — no Host, no TLS, the
-  # shape of a game or any binary protocol. The connection carries no name, so only the
-  # reverse mapping of the DNS answer can match it to the domain rule; the server's
-  # 400 is the proof it got out
-  # shellcheck disable=SC2016
-  bash_blind() {
-    timeout 15 bash -c '
-      exec 3<>"/dev/tcp/$1/80" || exit 1
-      printf "NOTHTTP\r\n\r\n" >&3
-      read -t 10 -r line <&3 && [[ -n "$line" ]]
-    ' _ "$1" 2>/dev/null
-  }
-  bash_blind archive.ubuntu.com || bash_blind archive.ubuntu.com || {
-    echo "  !! a nameless connection to a split domain got no answer — reverse mapping is off" >&2
+  # Force DNS on the client so sing-box sees the answer from its local resolver
+  if ! resolved=$(timeout 15 getent -s dns ahostsv4 "$SPLIT_HOST"); then
+    echo "  !! DNS returned no answer for $SPLIT_HOST" >&2
+    return 1
+  fi
+  read -r address _ <<<"$resolved"
+  [[ "$address" == "$SPLIT_ADDRESS" ]] || return 1
+  split_request "$blind" OK || {
+    echo "  !! a nameless connection got no answer after the DNS lookup" >&2
     return 1
   }
 }
 
-# The probe sing-box runs while the blocking TUN is up: DIRECT answers in milliseconds
-# only if the probe's mark takes its sockets past the redirect the way sing-box's own
-# go — inside the tunnel it would be blocked like everything else. BLOCK is the profile
-# that can never answer, and the distribution's sing-box has to carry the Clash API for
-# any of this to start
+probe_link() {
+  local peer="$1" subnet="$2" target="$3"
+  ip link add "${peer}0" type veth peer name "${peer}1" netns skvpn-probe
+  ip addr add "$subnet.1/30" dev "${peer}0"
+  ip link set "${peer}0" up
+  ip -n skvpn-probe addr add "$subnet.2/30" dev "${peer}1"
+  ip -n skvpn-probe addr add "$target/32" dev "${peer}1"
+  ip -n skvpn-probe link set "${peer}1" up
+}
+
+probe_server() {
+  local split_subnet=10.99.250 ping_subnet=10.99.251
+  ip netns add skvpn-probe
+  ip -n skvpn-probe link set lo up
+  probe_link skvpn-split "$split_subnet" "$SPLIT_ADDRESS"
+  probe_link skvpn-ping "$ping_subnet" "$PING_ADDRESS"
+  ip -n skvpn-probe addr add "$MARK_ADDRESS/32" dev skvpn-split1
+  # The TUN uses the default interface. The ping probe must select the other interface
+  ip route add default via "$split_subnet.2" dev skvpn-split0
+  ip route add "$PING_ADDRESS/32" via "$ping_subnet.2" dev skvpn-ping0
+  printf '%s %s\n' "$SPLIT_ADDRESS" "$SPLIT_HOST" "$PING_ADDRESS" "$PING_HOST" >>/etc/hosts
+  # A certificate the probe's own TLS stack accepts: the delay test verifies the target
+  # like any https client, so a self-signed leaf is an error and the exit reads as dead.
+  # One self-signed CA that is also the leaf keeps it to one file
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$PING_HOST" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "subjectAltName=DNS:$PING_HOST" \
+    -keyout /tmp/skvpn-probe.key -out /tmp/skvpn-probe.crt >/dev/null 2>&1
+  cat >/tmp/skvpn-probe.py <<'PY'
+import http.server, ssl, sys, threading
+
+class Answer(http.server.BaseHTTPRequestHandler):
+    def parse_request(self):
+        if self.raw_requestline == b"SKVPN\n":
+            self.wfile.write(b"OK\n")
+            return False
+        return super().parse_request()
+
+    def do_HEAD(self):
+        self.send_response(204)
+        self.end_headers()
+
+    do_GET = do_HEAD
+
+    def log_message(self, *args):
+        pass
+
+plain = http.server.ThreadingHTTPServer((sys.argv[1], 80), Answer)
+secure = http.server.ThreadingHTTPServer(("0.0.0.0", 443), Answer)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain("/tmp/skvpn-probe.crt", "/tmp/skvpn-probe.key")
+secure.socket = context.wrap_socket(secure.socket, server_side=True)
+threading.Thread(target=plain.serve_forever, daemon=True).start()
+secure.serve_forever()
+PY
+  ip netns exec skvpn-probe python3 /tmp/skvpn-probe.py "$SPLIT_ADDRESS" \
+    >/tmp/skvpn-probe.log 2>&1 &
+  for _ in {1..50}; do
+    if ip netns exec skvpn-probe timeout 1 bash -c \
+      "exec 3<>/dev/tcp/$SPLIT_ADDRESS/80 4<>/dev/tcp/$PING_ADDRESS/443" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  cat /tmp/skvpn-probe.log >&2
+  return 1
+}
+
+# DIRECT needs the probe socket mark to cross the blocking TUN. BLOCK cannot answer
 ping_smoke() {
   local prefix="$1" out
   install -m 640 -g sing-box /dev/stdin /etc/sing-box/profiles/DIRECT.json <<'EOF'
@@ -184,7 +270,10 @@ EOF
   install -m 640 -g sing-box /dev/stdin /etc/sing-box/profiles/BLOCK.json <<'EOF'
 {"outbounds":[{"type":"block","tag":"proxy"}]}
 EOF
-  "$prefix/bin/skvpn" ping set https://archive.ubuntu.com/ | grep -qF 'stored'
+  "$prefix/bin/skvpn" ping set "https://$PING_HOST/" | grep -qF 'stored'
+  # The probe verifies the target like any https client: the certificate is trusted
+  # before it is started, or the exit reads as dead for a reason that is not the bypass
+  bash -c "${PING_TRUST[$distro]}" >/dev/null || return 1
   out=$("$prefix/bin/skvpn" ping 2>&1) || {
     printf '%s\n' "$out" >&2
     return 1
@@ -192,7 +281,67 @@ EOF
   printf '%s\n' "$out"
   grep -qE '^   DIRECT .* [0-9]+ ms$' <<<"$out" || return 1
   grep -qE '^   BLOCK .* (unreachable|timeout)$' <<<"$out" || return 1
+  # Use an unlisted interpreter and a target with no split rule or specific route
+  cp "$(readlink -f "$(command -v python3)")" /tmp/py
+  mark_test='import socket, ssl, sys
+sock = socket.socket()
+if sys.argv[1] == "yes":
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x2024)
+sock.settimeout(20)
+sock.connect((sys.argv[2], 443))
+with ssl.create_default_context().wrap_socket(sock, server_hostname=sys.argv[3]) as tls:
+    tls.sendall(b"HEAD / HTTP/1.0\r\n\r\n")
+    with tls.makefile("rb") as response:
+        assert response.readline().startswith(b"HTTP/1.0 204 ")'
+  if ! timeout 30 /tmp/py -c "$mark_test" yes "$MARK_ADDRESS" "$PING_HOST"; then
+    echo "  !! a marked socket could not leave the active TUN" >&2
+    return 1
+  fi
+  if timeout 30 /tmp/py -c "$mark_test" no "$MARK_ADDRESS" "$PING_HOST" 2>/dev/null; then
+    echo "  !! a socket without the mark left the active TUN past the block" >&2
+    return 1
+  fi
   rm -f /etc/sing-box/profiles/DIRECT.json /etc/sing-box/profiles/BLOCK.json
+}
+
+# Match the unit's privileges. Root would mask a failure in process detection
+SERVICE_CAPS=+net_admin,+net_raw,+net_bind_service,+sys_ptrace,+dac_read_search
+
+start_blocking_tun() {
+  printf '%s\n' '{"outbounds":[{"type":"block","tag":"proxy"}]}' >/tmp/skvpn-block-profile.json
+  sing-box check -C /etc/sing-box/base.d -c /tmp/skvpn-block-profile.json
+  install -d -o sing-box -g sing-box /tmp/skvpn-sing-box
+  chmod 644 /tmp/skvpn-block-profile.json
+  setpriv --reuid=sing-box --regid=sing-box --init-groups \
+    --inh-caps="$SERVICE_CAPS" --ambient-caps="$SERVICE_CAPS" \
+    sing-box -D /tmp/skvpn-sing-box -C /etc/sing-box/base.d \
+    -c /tmp/skvpn-block-profile.json run >/tmp/skvpn-sing-box.log 2>&1 &
+  sing_box_pid=$!
+  for _ in {1..50}; do
+    ip link show dev skvpn-tun >/dev/null 2>&1 && return 0
+    kill -0 "$sing_box_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  cat /tmp/skvpn-sing-box.log >&2
+  return 1
+}
+
+say() { printf '\n  -- %s\n' "$1"; }
+
+routing_smoke() {
+  local prefix="$1" sing_box_pid
+  ip link set lo up
+  probe_server
+  start_blocking_tun
+  setpriv --reuid=sing-box --regid=sing-box --init-groups \
+    --inh-caps="$SERVICE_CAPS" --ambient-caps="$SERVICE_CAPS" \
+    env NFT="$(command -v nft)" "$prefix/lib/skvpn/nft-bypass" apply --docker --tailscale --syncthing
+  say "split entries leave past the blocking TUN, an unlisted process does not"
+  split_smoke || return 1
+  say "skvpn ping measures outside the active TUN, through the distribution's sing-box"
+  ping_smoke "$prefix" || return 1
+  kill "$sing_box_pid"
+  wait "$sing_box_pid" 2>/dev/null || true
 }
 
 dind_smoke() {
@@ -239,34 +388,8 @@ dind_smoke() {
   DOCKER_HOST=$docker_host docker pull -q ubuntu:latest >/dev/null ||
     DOCKER_HOST=$docker_host docker pull -q ubuntu:latest >/dev/null
 
-  cat >/tmp/skvpn-block-profile.json <<'EOF'
-{"outbounds":[{"type":"block","tag":"proxy"}]}
-EOF
-  split_setup "$prefix"
-  # The real merge of base, extra and the imperative split file, judged by the real
-  # sing-box — a field its build does not know refuses the lot right here
-  sing-box check -C /etc/sing-box/base.d -c /tmp/skvpn-block-profile.json
-  # As the unit would run it: the service user with the unit's capabilities, never root.
-  # PITFALLS.md, "A process rule is a silent no-op without two capabilities", says what
-  # root would prove instead
-  local caps=+net_admin,+net_raw,+net_bind_service,+sys_ptrace,+dac_read_search
-  install -d -o sing-box -g sing-box /tmp/skvpn-sing-box
-  chmod 644 /tmp/skvpn-block-profile.json
-  setpriv --reuid=sing-box --regid=sing-box --init-groups \
-    --inh-caps="$caps" --ambient-caps="$caps" \
-    sing-box -D /tmp/skvpn-sing-box -C /etc/sing-box/base.d \
-    -c /tmp/skvpn-block-profile.json run >/tmp/skvpn-sing-box.log 2>&1 &
-  sing_box_pid=$!
-
-  for _ in {1..50}; do
-    [[ -e /sys/class/net/skvpn-tun ]] && break
-    kill -0 "$sing_box_pid" 2>/dev/null || {
-      cat /tmp/skvpn-sing-box.log >&2
-      return 1
-    }
-    sleep 0.1
-  done
-  [[ -e /sys/class/net/skvpn-tun ]] || return 1
+  local caps="$SERVICE_CAPS"
+  start_blocking_tun
 
   # The units' ExecStartPost, under the unit's identity: not root, only its capabilities
   say "the bypass script inserts every rule as the service user"
@@ -290,12 +413,6 @@ EOF
     done
     exit 1
   '
-
-  say "split entries leave past the blocking TUN, an unlisted process does not"
-  split_smoke
-
-  say "skvpn ping measures outside the active TUN, through the distribution's sing-box"
-  ping_smoke "$prefix"
 
   say "the guard refuses its zone by name and by TLS name, and lets the rest out"
   kill "$sing_box_pid"
@@ -405,6 +522,16 @@ EOF
 # host half: find an engine, pull fresh, re-execute this script inside the container
 # ======================================================================================
 
+if [[ "${1:-}" == "--routing-smoke" ]]; then
+  if [[ "$$" != 1 ]]; then
+    echo "tests/distro.sh: --routing-smoke requires the test namespaces" >&2
+    exit 2
+  fi
+  distro="$2"
+  routing_smoke "$3"
+  exit
+fi
+
 if [[ "${1:-}" != "--inside" ]]; then
   engine=""
   for candidate in "${CONTAINER_ENGINE:-}" docker podman; do
@@ -455,7 +582,6 @@ fi
 distro="$2"
 [[ -z "${TOR_FLAGS[$distro]}" ]] || INSTALL_FLAGS+=("${TOR_FLAGS[$distro]}")
 
-say() { printf '\n  -- %s\n' "$1"; }
 die() {
   printf '  !! %s\n' "$1" >&2
   exit 1
@@ -585,6 +711,12 @@ if [[ -n "${TOR_FLAGS[$distro]}" ]]; then
     die "tor did not read both bridge files"
   rm -r /var/lib/skvpn/tor-bridges.d
 fi
+
+bash -c "${PING_DEPS[$distro]}" >/dev/null
+split_setup "$prefix"
+# Give the fixture its own default route. The PID namespace confines both test servers
+unshare --net --mount --pid --fork --mount-proc \
+  bash "$HERE/distro.sh" --routing-smoke "$distro" "$prefix"
 
 say "Docker-in-Docker reaches Ubuntu repositories through the active TUN"
 bash -c "${DIND_INSTALL[$distro]}" >/dev/null
