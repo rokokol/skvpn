@@ -73,14 +73,12 @@ declare -A DIND_INSTALL=(
   [fedora]='dnf install -y -q moby-engine'
 )
 
-# Test-harness dependencies only, both for the probe server the ping test starts: the
-# tools that make its certificate, and the way each distribution takes a new trust anchor
-# into the store the probe's TLS stack reads
+# The route tests run before Docker is installed and need their own tools and trust store
 declare -A PING_DEPS=(
   [debian]='apt-get install -y -qq ca-certificates openssl iproute2'
   [ubuntu]='apt-get install -y -qq ca-certificates openssl iproute2'
   [arch]='pacman -S --noconfirm --needed openssl iproute2 ca-certificates'
-  [fedora]='dnf install -y -q openssl iproute ca-certificates'
+  [fedora]='dnf install -y -q openssl iproute ca-certificates util-linux'
 )
 declare -A PING_TRUST=(
   [debian]='install -m 644 /tmp/skvpn-probe.crt /usr/local/share/ca-certificates/skvpn-probe.crt && update-ca-certificates -f'
