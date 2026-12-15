@@ -434,9 +434,9 @@ dind_smoke() {
   setpriv --reuid=sing-box --regid=sing-box --init-groups \
     --inh-caps="$caps" --ambient-caps="$caps" \
     env NFT="$(command -v nft)" "$prefix/lib/skvpn/nft-bypass" apply --docker --tailscale --syncthing || {
-    cat /tmp/skvpn-guard.log >&2
-    return 1
-  }
+      cat /tmp/skvpn-guard.log >&2
+      return 1
+    }
   # curl is a declared split name, and a split entry leaves before the guard by design;
   # the same binary under another name is the unlisted client
   cp "$(command -v curl)" /tmp/fetch
@@ -452,9 +452,9 @@ dind_smoke() {
   fi
   timeout 30 /tmp/fetch -fsS -o /dev/null https://deb.debian.org/ ||
     timeout 30 /tmp/fetch -fsS -o /dev/null https://deb.debian.org/ || {
-    echo "  !! the guard refused a site nobody listed" >&2
-    return 1
-  }
+      echo "  !! the guard refused a site nobody listed" >&2
+      return 1
+    }
 
   # As ExecStopPost runs it after a crash: the unit's identity, systemd's SERVICE_RESULT,
   # and no sing-box left. A live one would still take TCP: auto_redirect sends it to
@@ -499,18 +499,18 @@ dind_smoke() {
   setpriv --reuid=sing-box --regid=sing-box --init-groups \
     --inh-caps="$caps" --ambient-caps="$caps" \
     env NFT="$(command -v nft)" "$prefix/lib/skvpn/nft-bypass" apply --docker --tailscale --syncthing || {
-    cat /tmp/skvpn-guard.log >&2
-    return 1
-  }
+      cat /tmp/skvpn-guard.log >&2
+      return 1
+    }
   if nft list table inet skvpn-hold >/dev/null 2>&1; then
     echo "  !! the bypass step left the hold in place" >&2
     return 1
   fi
   timeout 30 /tmp/fetch -fsS -o /dev/null https://deb.debian.org/ ||
     timeout 30 /tmp/fetch -fsS -o /dev/null https://deb.debian.org/ || {
-    echo "  !! the network stayed shut after the hold went" >&2
-    return 1
-  }
+      echo "  !! the network stayed shut after the hold went" >&2
+      return 1
+    }
 
   dind_cleanup
   trap - RETURN

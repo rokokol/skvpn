@@ -919,7 +919,7 @@ if jq -e '.route.rules | map(select(.process_name == ["firefox"] and .outbound =
   jq -e '.dns.rules | length == 2 and all(.server == "bootstrap")' "$file" >/dev/null &&
   jq -e '.dns.rules | any(has("ip_cidr")) | not' "$file" >/dev/null &&
   [[ "$(stat -c %a "$file")" == 644 && "$out" == *'HY2 is still on the old rules'* &&
-  "$out" == *'sudo skvpn restart'* ]] &&
+    "$out" == *'sudo skvpn restart'* ]] &&
   ! grep -q restart "$SYSTEMCTL_LOG"; then
   ok
 else
@@ -1710,7 +1710,7 @@ world sub-set-stores-and-syncs
 url=$(sub_body "$HY2" "$TROJAN")
 sv sub set "$url" >/dev/null
 if [[ -e $(profile HY2) && -e $(profile TROJAN-node) &&
-"$(stat -c %a "$SKVPN_ROOT/etc/sing-box/subscription.url")" == 600 ]]; then
+  "$(stat -c %a "$SKVPN_ROOT/etc/sing-box/subscription.url")" == 600 ]]; then
   ok
 else
   fail "sub set did not write both profiles and guard the url"
@@ -1731,7 +1731,7 @@ python3 -c 'import base64, sys, urllib.parse as u; lines = [uri.partition("#") f
   "$sweden" "$norway" "$emoji" >"${url#file://}"
 sv sub sync >/dev/null
 if [[ $(grep -c . <<<"$names") == 3 && "$names" == "$(sv ls --names)" &&
-"$(jq -c sort <<<"$servers")" == '["emoji.example.com","norway.example.com","sweden.example.com"]' && "$servers" == "$(snapshot)" ]]; then
+  "$(jq -c sort <<<"$servers")" == '["emoji.example.com","norway.example.com","sweden.example.com"]' && "$servers" == "$(snapshot)" ]]; then
   ok
 else
   fail "the subscription replaced a distinct profile or changed an alias when it changed the encoding"
@@ -1749,9 +1749,9 @@ names=$(sv ls --names)
 servers=$(snapshot)
 manifest="$SKVPN_ROOT/etc/sing-box/subscription.profiles"
 if [[ $(jq -cr 'sort' <<<"$servers") == '["first.example.com","literal.example.com","second.example.com"]' &&
-$(jq -r '.outbounds[0].server' "$(profile Shared)") == first.example.com &&
-$(jq -r '.outbounds[0].server' "$(profile Shared--2)") == literal.example.com &&
-$(sort "$manifest") == "$names" ]]; then
+  $(jq -r '.outbounds[0].server' "$(profile Shared)") == first.example.com &&
+  $(jq -r '.outbounds[0].server' "$(profile Shared--2)") == literal.example.com &&
+  $(sort "$manifest") == "$names" ]]; then
   ok
 else
   fail "sync lost a node, changed an existing name, or wrote a duplicate manifest entry"
@@ -1765,7 +1765,7 @@ servers=$(snapshot)
 sub_body "$second" "$first" >/dev/null
 sv sub sync >/dev/null
 if [[ "$names" == "$(sv ls --names)" && "$servers" == "$(snapshot)" &&
-$(jq -r 'length' <<<"$servers") == 2 ]]; then
+  $(jq -r 'length' <<<"$servers") == 2 ]]; then
   ok
 else
   fail "the order of equal names changed the profiles behind them"
@@ -1775,7 +1775,7 @@ sub_body "$second" >/dev/null
 export FAKE_ACTIVE=Shared
 sv sub sync >/dev/null
 if [[ -n "$second_name" && -e $(profile "$second_name") &&
-$(jq -r '.outbounds[0].server' "$(profile Shared)") == first.example.com ]]; then
+  $(jq -r '.outbounds[0].server' "$(profile Shared)") == first.example.com ]]; then
   unset FAKE_ACTIVE
   sv sub sync >/dev/null
   if [[ $(sv ls --names) == "$second_name" ]]; then
@@ -2213,7 +2213,7 @@ saved="$SKVPN_ROOT/var/lib/skvpn/install-state/rp-filter-before-discord-voice"
 env "${installer_env[@]}" \
   "$REPO/install.sh" --prefix "$SKVPN_ROOT/usr" >/dev/null
 if [[ "$(<"$SYSCTL_STATE")" == 1 && ! -e "$saved" &&
-! -e "$SKVPN_ROOT/etc/sysctl.d/90-skvpn.conf" ]]; then
+  ! -e "$SKVPN_ROOT/etc/sysctl.d/90-skvpn.conf" ]]; then
   ok
 else
   fail "a repeated install lost the old rp_filter value, or a flagless run did not restore it"
@@ -2257,14 +2257,14 @@ for path in "${manifest_paths[@]}"; do
   [[ ! -e "$path" ]] || leftover+=" $path"
 done
 if [[ "$(<"$SYSCTL_STATE")" == 0 && "$manifest_complete" == 1 &&
-"${#manifest_paths[@]}" -ge 8 && -z "$leftover" &&
-! -e "$manifest" && ! -e "$SKVPN_ROOT/usr/bin/skvpn" &&
-! -e "$SKVPN_ROOT/etc/sing-box/base.d/00-base.json" &&
-! -e "$SKVPN_ROOT/systemd/sing-box@.service.d/skvpn.conf" &&
-! -e "$SKVPN_ROOT/systemd/skvpn-restore.service" &&
-! -e "$SKVPN_ROOT/systemd/skvpn-sync.service" &&
-! -e "$SKVPN_ROOT/systemd/skvpn-sync.timer" &&
-! -e "$SKVPN_ROOT/etc/sysctl.d/90-skvpn.conf" ]]; then
+  "${#manifest_paths[@]}" -ge 8 && -z "$leftover" &&
+  ! -e "$manifest" && ! -e "$SKVPN_ROOT/usr/bin/skvpn" &&
+  ! -e "$SKVPN_ROOT/etc/sing-box/base.d/00-base.json" &&
+  ! -e "$SKVPN_ROOT/systemd/sing-box@.service.d/skvpn.conf" &&
+  ! -e "$SKVPN_ROOT/systemd/skvpn-restore.service" &&
+  ! -e "$SKVPN_ROOT/systemd/skvpn-sync.service" &&
+  ! -e "$SKVPN_ROOT/systemd/skvpn-sync.timer" &&
+  ! -e "$SKVPN_ROOT/etc/sysctl.d/90-skvpn.conf" ]]; then
   ok
 else
   fail "uninstall did not consume the manifest, restore policy, or repeat quietly"
@@ -2463,8 +2463,8 @@ world installer-drops-tor-without-its-flag
 "$REPO/install.sh" --destdir "$SKVPN_ROOT/stage" --tor >/dev/null
 "$REPO/install.sh" --destdir "$SKVPN_ROOT/stage" >/dev/null
 if [[ ! -e "$(guard_stage sing-box/tor.json)" && ! -e "$(guard_stage sing-box/torrc)" &&
-! -e "$(guard_stage sing-box/tor-resolv.conf)" && ! -e "$(guard_stage sing-box/tor-nsswitch.conf)" &&
-! -e "$(guard_stage systemd/system/skvpn-tor.service)" && ! -e "$(guard_stage sysusers.d/skvpn-tor.conf)" ]] &&
+  ! -e "$(guard_stage sing-box/tor-resolv.conf)" && ! -e "$(guard_stage sing-box/tor-nsswitch.conf)" &&
+  ! -e "$(guard_stage systemd/system/skvpn-tor.service)" && ! -e "$(guard_stage sysusers.d/skvpn-tor.conf)" ]] &&
   ! grep -qE 'skvpn-tor|/torrc$|/tor\.json$' "$SKVPN_ROOT/stage/usr/local/share/skvpn/install-manifest" &&
   jq -e '.outbounds | all(.tag != "tor")' "$(guard_stage sing-box/base.d/00-base.json)" >/dev/null; then
   ok
@@ -2567,9 +2567,9 @@ env "${installer_env[@]}" "$REPO/install.sh" --prefix "$SKVPN_ROOT/usr" --no-sys
 install_log="$(<"$SYSTEMCTL_LOG")"
 env "${installer_env[@]}" "$REPO/install.sh" --prefix "$SKVPN_ROOT/usr" --no-systemd --uninstall >/dev/null
 if [[ -z "$install_log" && -z "$(<"$SYSTEMCTL_LOG")" &&
-"$(<"$SYSCTL_STATE")" == 0 &&
-! -e "$SKVPN_ROOT/usr/bin/skvpn" &&
-! -e "$SKVPN_ROOT/etc/sing-box/base.d/00-base.json" ]]; then
+  "$(<"$SYSCTL_STATE")" == 0 &&
+  ! -e "$SKVPN_ROOT/usr/bin/skvpn" &&
+  ! -e "$SKVPN_ROOT/etc/sing-box/base.d/00-base.json" ]]; then
   ok
 else
   fail "--no-systemd talked to systemd or sysctl, or its uninstall left files"
@@ -2667,10 +2667,10 @@ if env "${installer_env[@]}" "$REPO/install.sh" --prefix "$SKVPN_ROOT/usr" \
   --extra-settings "$SKVPN_ROOT/extra.json" >/dev/null 2>&1; then
   fail "an instance that died on the new base was reported as installed"
 elif [[ "$(<"$base")" == "$base_before" &&
-! -e "$SKVPN_ROOT/etc/sing-box/base.d/50-extra.json" &&
-"$(grep -c '^restart sing-box@HY2.service$' "$SYSTEMCTL_LOG")" == 2 &&
--s "$JOURNALCTL_LOG" &&
-"$(cat "$(active_file)")" == HY2 ]]; then
+  ! -e "$SKVPN_ROOT/etc/sing-box/base.d/50-extra.json" &&
+  "$(grep -c '^restart sing-box@HY2.service$' "$SYSTEMCTL_LOG")" == 2 &&
+  -s "$JOURNALCTL_LOG" &&
+  "$(cat "$(active_file)")" == HY2 ]]; then
   ok
 else
   fail "the previous base was not restored, the instance not restarted onto it, or the journal not shown"
@@ -2760,8 +2760,8 @@ custom=$("${render[@]}" --tun-address fd00::1/126 --tun-address 10.7.0.1/30 --dn
 named=0
 "${render[@]}" --dns-server dns.quad9.net >/dev/null 2>&1 || named=$?
 if [[ "$(grep -m1 '^nameserver' <<<"$default")" == "nameserver 172.19.0.2" &&
-"$(grep '^nameserver' <<<"$custom")" == "nameserver 10.7.0.2"$'\n'"nameserver 9.9.9.9" &&
-"$(grep -c '^nameserver' <<<"$default")" == 2 && "$named" != 0 ]] &&
+  "$(grep '^nameserver' <<<"$custom")" == "nameserver 10.7.0.2"$'\n'"nameserver 9.9.9.9" &&
+  "$(grep -c '^nameserver' <<<"$default")" == 2 && "$named" != 0 ]] &&
   grep -qE '^options .*timeout:[1-3]( |$)' <<<"$default"; then
   ok
 else
